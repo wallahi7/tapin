@@ -33,7 +33,10 @@ here = Path(__file__).parent
 run = lambda *a: subprocess.run([sys.executable, str(here / "tapin.py"), *a], capture_output=True, text=True, timeout=120)
 
 opened = json.loads(run("open", start, "--no-tunnel").stdout)
-assert opened["url"].startswith("http://127.0.0.1:") and len(opened["password"]) == 8, opened
+assert opened["url"].startswith("http://127.0.0.1:") and opened["url"].endswith("#password=" + opened["password"]), opened
+code = lambda: subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", opened["url"].split("#")[0]],
+                              capture_output=True, text=True).stdout
+assert code() == "200", code()
 try:
     def human():  # pretend a person on a phone fills the form a few seconds later
         time.sleep(6)
@@ -47,8 +50,9 @@ try:
     res = json.loads(w.stdout)
     assert w.returncode == 0 and res["done"] and res["url"].endswith("/home"), (w.returncode, w.stdout, w.stderr)
     print(f"e2e ok: login noticed {time.time() - t:.1f}s after wait started ->", res["url"])
-    novnc = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", opened["url"]], capture_output=True, text=True).stdout
-    assert novnc == "200", novnc
-    print("noVNC page 200")
+    time.sleep(0.5)
+    assert res["link_closed"] and code() == "000", code()  # phone link is gone the moment login is done
+    assert tapin.tabs(9277)[0].endswith("/home")  # ...but the agent still owns the logged-in browser
+    print("phone link closed after login, browser kept")
 finally:
     print(run("stop").stdout.strip())
