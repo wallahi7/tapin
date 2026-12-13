@@ -17,7 +17,8 @@ tapin stop
 - **Knows when you're done.** `tapin wait` watches the tabs and returns as soon as you leave the login pages (or `--until <regex>`), so the agent never asks "tell me when you're done".
 - **Gives the browser back.** On success the phone link (VNC, web page, tunnel) is killed at once; the logged-in browser stays for the agent.
 - **Logins stick.** `--profile NAME` keeps a Chrome profile under `~/.tapin/profiles/`, so next time the agent is already signed in.
-- **MCP server included.** `claude mcp add tapin -- python3 tapin_mcp.py` gives Claude Code, Codex or any MCP client `tapin_open / tapin_wait / tapin_stop`.
+- **MCP server included.** `claude mcp add tapin -- python3 tapin_mcp.py` gives Claude Code, Codex or any MCP client `tapin_open / tapin_wait / tapin_link / tapin_stop`.
+- **Second wall later? Same browser.** `tapin link` gives a fresh link + new password for the browser already open (tabs and cookies untouched, 0.4 s), e.g. a 2FA prompt halfway through a task or a dropped link.
 
 It is glue around great open source: Xvfb, Chromium DevTools Protocol, x11vnc, noVNC + websockify, cloudflared.
 
@@ -43,7 +44,8 @@ Ubuntu 23.10+ blocks Chrome's sandbox for unprivileged users. tapin sees that an
 | `wait --until 'dashboard'` | done when any tab URL matches |
 | `wait --timeout 1800` | give up after N seconds (exit 1) |
 | `wait --keep-link` | leave the phone link open after login |
-| `status` | link, password and open tabs |
+| `link` | fresh phone link + new password for the open browser |
+| `status` | link, password, open tabs, whether browser and link are alive |
 
 ## Security
 
@@ -69,5 +71,6 @@ tapin does not do approval queues, audit logs or multi-tenant isolation. If you 
 ## Test
 
 ```bash
-python test_tapin.py   # local login site, a fake "human" logs in over CDP; asserts `tapin wait` notices, closes the link, keeps the browser
+python test_tapin.py   # 37 checks, ~28 s: local login site, a fake "human" logs in over CDP; `wait` notices, closes the link,
+                       # keeps the browser; VNC refuses no-password, ports localhost-only, timeout, relink, profile keeps login
 ```

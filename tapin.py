@@ -4,13 +4,14 @@
   tapin open https://github.com/login     # prints a phone link + password, browser keeps the profile
   tapin wait                              # blocks until the human finished logging in (exit 0) or timeout (exit 1);
                                           # on success the phone link is shut at once, the browser stays for the agent
+  tapin link                              # later 2FA/captcha on the same browser: a fresh phone link, tabs untouched
   tapin stop
 
 The agent keeps driving the very same browser over CDP (default http://127.0.0.1:9277), e.g.
 Playwright `chromium.connect_over_cdp("http://127.0.0.1:9277")`. Stdlib only.
 Glue of: Xvfb + Chromium (CDP) + x11vnc + noVNC/websockify + cloudflared quick tunnel.
 """
-import argparse, glob, json, os, re, secrets, shutil, signal, subprocess, sys, time, urllib.request
+import argparse, glob, json, os, re, secrets, shutil, signal, socket, subprocess, sys, time, urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -75,6 +76,15 @@ def load():
 
 def stop(_=None):
     st = load()
+    if len(st.get("pids", [])) > 1:  # Chrome alone first: killing its whole group at once loses unsaved cookies
+        try:
+            os.kill(st["pids"][1], signal.SIGTERM)
+            for _ in range(50):
+                if not alive(st["pids"][1]):
+                    break
+                time.sleep(0.1)
+        except ProcessLookupError:
+            pass
     for pid in st.get("pids", []) + st.get("link_pids", []):
         try:
             os.killpg(pid, signal.SIGTERM)
@@ -86,11 +96,16 @@ def stop(_=None):
 
 def close_link(st):
     """Cut the human's access (VNC, web, tunnel) but keep Xvfb + Chrome for the agent."""
-    for pid in st.pop("link_pids", []):
+    pids = st.pop("link_pids", [])
+    for pid in pids:
         try:
             os.killpg(pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
             pass
+    for _ in range(30):  # free the ports before a relink reuses them
+        if not any(map(alive, pids)):
+            break
+        time.sleep(0.1)
     st["url"] = None
     STATE.write_text(json.dumps(st))
 
@@ -100,8 +115,8 @@ def open_(a):
     if load():
         stop()
     HOME.mkdir(parents=True, exist_ok=True)
-    web, chrome = novnc_dir(), find_chrome()
-    pw = secrets.token_urlsafe(8)[:8]  # VNC passwords are max 8 chars
+    novnc_dir()
+    chrome = find_chrome()
     disp = f":{a.display}"
     pids = [spawn(["Xvfb", disp, "-screen", "0", f"{a.size}x24", "-nolisten", "tcp"], "xvfb.log")]
     for _ in range(50):
@@ -114,25 +129,9 @@ def open_(a):
                        "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check", "--test-type",
                        "--window-position=0,0", f"--window-size={w},{h}", *flags, a.url], "chrome.log", {"DISPLAY": disp})
     pids.append(browser(flags))
-    subprocess.run(["x11vnc", "-storepasswd", pw, str(HOME / "vncpass")], capture_output=True, check=True)
-    link = [spawn(["x11vnc", "-display", disp, "-rfbauth", str(HOME / "vncpass"), "-localhost", "-forever",
-                       "-shared", "-rfbport", str(a.vnc)], "vnc.log")]
-    link.append(spawn(["websockify", f"--web={web}", f"127.0.0.1:{a.web}", f"127.0.0.1:{a.vnc}"], "web.log"))
-    base = f"http://127.0.0.1:{a.web}"
-    if not a.no_tunnel:
-        need("cloudflared")
-        link.append(spawn(["cloudflared", "tunnel", "--url", base, "--no-autoupdate"], "tunnel.log"))
-        for _ in range(60):
-            m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", (HOME / "tunnel.log").read_text())
-            if m:
-                base = m.group(0)
-                break
-            time.sleep(1)
-        else:
-            print("tapin: tunnel did not come up, falling back to local url", file=sys.stderr)
-    # password rides in the #fragment: one tap on the phone, and browsers never send fragments to the tunnel/server
-    st = {"url": f"{base}/vnc.html?autoconnect=1&resize=scale#password={pw}", "password": pw, "start": a.url,
-          "cdp": f"http://127.0.0.1:{a.cdp}", "cdp_port": a.cdp, "pids": pids, "link_pids": link, "opened": time.time()}
+    st = {"start": a.url, "cdp": f"http://127.0.0.1:{a.cdp}", "cdp_port": a.cdp, "pids": pids, "opened": time.time(),
+          "display": a.display, "vnc": a.vnc, "web": a.web, "tunnel": not a.no_tunnel}
+    start_link(st)
     for _ in range(50):  # wait until CDP answers so the agent can connect right away
         try:
             tabs(a.cdp)
@@ -148,6 +147,60 @@ def open_(a):
     else:
         STATE.write_text(json.dumps(st)); stop()
         sys.exit(f"tapin: browser did not start (see {HOME / 'chrome.log'})")
+    STATE.write_text(json.dumps(st))
+    return {k: st[k] for k in ("url", "password", "cdp")}
+
+
+def start_link(st):
+    """Phone access to the running browser: VNC (new password each time) + noVNC web page + optional tunnel."""
+    pw = secrets.token_urlsafe(8)[:8]  # VNC passwords are max 8 chars
+    subprocess.run(["x11vnc", "-storepasswd", pw, str(HOME / "vncpass")], capture_output=True, check=True)
+    link = [spawn(["x11vnc", "-display", f":{st['display']}", "-rfbauth", str(HOME / "vncpass"), "-localhost", "-forever",
+                   "-shared", "-rfbport", str(st["vnc"])], "vnc.log")]
+    link.append(spawn(["websockify", f"--web={novnc_dir()}", f"127.0.0.1:{st['web']}", f"127.0.0.1:{st['vnc']}"], "web.log"))
+    base = f"http://127.0.0.1:{st['web']}"
+    for _ in range(50):  # hand out the link only once the page answers
+        try:
+            socket.create_connection(("127.0.0.1", st["web"]), timeout=1).close()
+            break
+        except OSError:
+            time.sleep(0.1)
+    if st["tunnel"]:
+        need("cloudflared")
+        (HOME / "tunnel.log").write_text("")
+        link.append(spawn(["cloudflared", "tunnel", "--url", base, "--no-autoupdate"], "tunnel.log"))
+        for _ in range(60):
+            m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", (HOME / "tunnel.log").read_text())
+            if m:
+                base = m.group(0)
+                break
+            time.sleep(1)
+        else:
+            print("tapin: tunnel did not come up, falling back to local url", file=sys.stderr)
+    # password rides in the #fragment: one tap on the phone, and browsers never send fragments to the tunnel/server
+    st.update(url=f"{base}/vnc.html?autoconnect=1&resize=scale#password={pw}", password=pw, link_pids=link)
+
+
+def alive(pid):
+    try:
+        if os.waitpid(pid, os.WNOHANG)[0]:  # our own exited child (MCP server process): reap it
+            return False
+    except ChildProcessError:
+        pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def relink(_=None):
+    """New phone link for the browser already open (after `wait` closed it, or a tunnel died); tabs are kept."""
+    st = load()
+    if not st or not all(map(alive, st["pids"])):
+        sys.exit("tapin: no running browser — run `tapin open URL` first")
+    close_link(st)
+    start_link(st)
     STATE.write_text(json.dumps(st))
     return {k: st[k] for k in ("url", "password", "cdp")}
 
@@ -198,6 +251,7 @@ def main(argv=None):
     w.add_argument("--settle", type=float, default=3)
     w.add_argument("--every", type=float, default=2)
     w.add_argument("--keep-link", action="store_true", help="leave the phone link open after login")
+    sub.add_parser("link", help="fresh phone link for the browser already open (keeps its tabs)")
     sub.add_parser("status")
     sub.add_parser("stop")
     a = p.parse_args(argv)
@@ -209,8 +263,10 @@ def main(argv=None):
                 out["tabs"] = tabs(st["cdp_port"])
             except OSError:
                 out["tabs"] = None
+            out["browser_alive"] = all(map(alive, st["pids"]))
+            out["link_alive"] = bool(st.get("link_pids")) and all(map(alive, st["link_pids"]))
     else:
-        out = {"open": open_, "wait": wait, "stop": stop}[a.cmd](a)
+        out = {"open": open_, "wait": wait, "link": relink, "stop": stop}[a.cmd](a)
     print(json.dumps(out, indent=1))
     return 0 if out.get("done", True) else 1
 

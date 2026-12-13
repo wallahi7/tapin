@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""tapin as an MCP server (stdio, stdlib only) — gives Claude Code / Codex / any MCP agent three tools:
-tapin_open(url), tapin_wait(until?, timeout?), tapin_stop().
+"""tapin as an MCP server (stdio, stdlib only) — gives Claude Code / Codex / any MCP agent four tools:
+tapin_open(url), tapin_wait(until?, timeout?), tapin_link(), tapin_stop().
 Add to Claude Code:  claude mcp add tapin -- python3 /path/to/tapin_mcp.py"""
 import contextlib, io, json, sys
 from types import SimpleNamespace as NS
@@ -15,6 +15,8 @@ TOOLS = [
     {"name": "tapin_wait", "description": "Block until the human finished logging in (left the login pages) or until a tab URL matches `until`. "
      "On success the phone link is closed; keep driving the same browser over CDP.",
      "inputSchema": {"type": "object", "properties": {"until": {"type": "string"}, "timeout": {"type": "number"}}}},
+    {"name": "tapin_link", "description": "Fresh phone link + password for the browser already open (e.g. a second 2FA or captcha later), "
+     "tabs and cookies untouched.", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "tapin_stop", "description": "Close the shared browser and the phone link.", "inputSchema": {"type": "object", "properties": {}}},
 ]
 OPEN = dict(size="520x1040", display=77, vnc=5977, web=6077, cdp=9277)
@@ -25,6 +27,8 @@ def call(name, a):
         return tapin.open_(NS(url=a["url"], no_tunnel=a.get("local_only", False), profile=a.get("profile", "default"), **OPEN))
     if name == "tapin_wait":
         return tapin.wait(NS(until=a.get("until"), timeout=a.get("timeout", 1800), settle=3, every=2, keep_link=False))
+    if name == "tapin_link":
+        return tapin.relink()
     return tapin.stop()
 
 
