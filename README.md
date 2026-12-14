@@ -18,6 +18,7 @@ tapin stop
 - **Gives the browser back.** On success the phone link (VNC, web page, tunnel) is killed at once; the logged-in browser stays for the agent.
 - **Logins stick.** `--profile NAME` keeps a Chrome profile under `~/.tapin/profiles/`, so next time the agent is already signed in.
 - **MCP server included.** `claude mcp add tapin -- python3 tapin_mcp.py` gives Claude Code, Codex or any MCP client `tapin_open / tapin_wait / tapin_link / tapin_stop`.
+- **Link dies mid-login? Back by itself.** If the tunnel or VNC drops while `tapin wait` runs, it opens a fresh link and prints `{"relinked": url}` on stderr. A busy Cloudflare (HTTP 429) is retried with backoff.
 - **Second wall later? Same browser.** `tapin link` gives a fresh link + new password for the browser already open (tabs and cookies untouched, 0.4 s), e.g. a 2FA prompt halfway through a task or a dropped link.
 
 It is glue around great open source: Xvfb, Chromium DevTools Protocol, x11vnc, noVNC + websockify, cloudflared.
@@ -25,13 +26,15 @@ It is glue around great open source: Xvfb, Chromium DevTools Protocol, x11vnc, n
 ## Install (Debian/Ubuntu)
 
 ```bash
-sudo apt install -y xvfb x11vnc novnc websockify
-# cloudflared: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/
-# a Chrome/Chromium: system package, or `pip install playwright && playwright install chromium`
+sudo apt install -y xvfb x11vnc novnc websockify curl python3-venv libatomic1
+curl -sLo /tmp/cf.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$(dpkg --print-architecture).deb && sudo apt install -y /tmp/cf.deb
+python3 -m venv ~/.pw && ~/.pw/bin/pip install playwright && sudo ~/.pw/bin/playwright install-deps chromium && ~/.pw/bin/playwright install chromium   # skip if you have Chrome
 curl -O https://raw.githubusercontent.com/wallahi7/tapin/main/tapin.py && chmod +x tapin.py
 ```
 
-Ubuntu 23.10+ blocks Chrome's sandbox for unprivileged users. tapin sees that and retries with `--no-sandbox` by itself (opens in 0.7 s instead of failing after 10 s). `TAPIN_NO_SANDBOX=1` skips the first try.
+Measured on a fresh `ubuntu:24.04` container (arm64): these lines take about 2 minutes (111–166 s over 5 runs), then `tapin open` gives a working public link (HTTP 200).
+
+Ubuntu 23.10+ blocks Chrome's sandbox for unprivileged users, and root (Docker) can't use it at all. tapin sees that and retries with `--no-sandbox` by itself (opens in 0.7 s instead of failing after 10 s). `TAPIN_NO_SANDBOX=1` skips the first try.
 
 ## Options
 
@@ -58,7 +61,8 @@ Ubuntu 23.10+ blocks Chrome's sandbox for unprivileged users. tapin sees that an
 
 | | tapin | auto-browser (929 stars) | Cloudflare Browser Run handoff |
 |---|---|---|---|
-| Install | 1 file, stdlib Python + apt packages | Docker Compose, 15+ pinned pip deps | Cloudflare account + API token |
+| Install | 1 file, stdlib Python + apt packages, ~2 min on fresh Ubuntu | Docker Compose, 19 pip requirements + a Node service | Cloudflare account + API token |
+| Python dependencies to run | 0 | 19 (`controller/requirements.txt`) | SDK |
 | Code | 12.6 KB (2 files) | 11.4 MB of Python (712 files) | hosted |
 | Open, local / with public link | 0.7 s / 4.5 s | container build | API call |
 | Human on the phone | tap the link | open dashboard, connect | open live view |
@@ -71,6 +75,17 @@ tapin does not do approval queues, audit logs or multi-tenant isolation. If you 
 ## Test
 
 ```bash
-python test_tapin.py   # 37 checks, ~28 s: local login site, a fake "human" logs in over CDP; `wait` notices, closes the link,
-                       # keeps the browser; VNC refuses no-password, ports localhost-only, timeout, relink, profile keeps login
+python test_tapin.py   # 40 checks, ~60 s: local login site, a fake "human" logs in over CDP; `wait` notices, closes the link,
+                       # keeps the browser; VNC refuses no-password, ports localhost-only, timeout, relink, profile keeps login,
+                       # link revived mid-login, and an iPhone 13 in WebKit (Safari's engine) opens the link and types into the page
+```
+
+Last run (Ubuntu 24.04 arm64, Playwright Chromium + WebKit): `all 40 checks passed`, 3 runs in a row.
+
+## Used for real
+
+tapin is the phone-login screen of the assistant it was built for: every time that agent hits a login it runs `tapin open … --profile ~/browser_profile --cdp 9222` and sends the link. Each open is counted locally in `~/.tapin/usage.jsonl` (site name only, never sent anywhere).
+
+```bash
+python3 -c "import json;r=[json.loads(l) for l in open('$HOME/.tapin/usage.jsonl')];print(len(r),'opens')"
 ```

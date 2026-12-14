@@ -118,6 +118,10 @@ def open_(a):
     novnc_dir()
     chrome = find_chrome()
     disp = f":{a.display}"
+    for _ in range(50):  # a display that was just killed may still hold its lock for a moment
+        if not Path(f"/tmp/.X{a.display}-lock").exists():
+            break
+        time.sleep(0.1)
     pids = [spawn(["Xvfb", disp, "-screen", "0", f"{a.size}x24", "-nolisten", "tcp"], "xvfb.log")]
     for _ in range(50):
         if Path(f"/tmp/.X11-unix/X{a.display}").exists():
@@ -137,8 +141,8 @@ def open_(a):
             tabs(a.cdp)
             break
         except OSError:
-            if not flags and "No usable sandbox" in (HOME / "chrome.log").read_text():
-                # Ubuntu 23.10+ AppArmor blocks Chrome's user-namespace sandbox; Playwright/Puppeteer CI do the same
+            if not flags and re.search(r"No usable sandbox|Running as root without --no-sandbox", (HOME / "chrome.log").read_text()):
+                # Ubuntu 23.10+ AppArmor blocks Chrome's user-namespace sandbox, and root (Docker) can't use it at all
                 print("tapin: Chrome sandbox blocked by the OS, retrying with --no-sandbox", file=sys.stderr)
                 flags = ["--no-sandbox"]
                 pids[1] = browser(flags)
@@ -148,6 +152,8 @@ def open_(a):
         STATE.write_text(json.dumps(st)); stop()
         sys.exit(f"tapin: browser did not start (see {HOME / 'chrome.log'})")
     STATE.write_text(json.dumps(st))
+    with open(HOME / "usage.jsonl", "a") as f:  # local only, never sent anywhere
+        f.write(json.dumps({"t": time.time(), "site": site(a.url), "tunnel": not a.no_tunnel}) + "\n")
     return {k: st[k] for k in ("url", "password", "cdp")}
 
 
@@ -167,14 +173,23 @@ def start_link(st):
             time.sleep(0.1)
     if st["tunnel"]:
         need("cloudflared")
-        (HOME / "tunnel.log").write_text("")
-        link.append(spawn(["cloudflared", "tunnel", "--url", base, "--no-autoupdate"], "tunnel.log"))
-        for _ in range(60):
-            m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", (HOME / "tunnel.log").read_text())
+        for attempt in range(4):  # quick tunnels answer 429 when Cloudflare is busy; a few seconds later usually works
+            (HOME / "tunnel.log").write_text("")
+            cf = spawn(["cloudflared", "tunnel", "--url", base, "--no-autoupdate"], "tunnel.log")
+            for _ in range(60):
+                log = (HOME / "tunnel.log").read_text()
+                m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", log)
+                if m or "status 429" in log or not alive(cf):
+                    break
+                time.sleep(1)
             if m:
-                base = m.group(0)
+                base = m.group(0); link.append(cf)
                 break
-            time.sleep(1)
+            try:
+                os.killpg(cf, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            time.sleep(5 * (attempt + 1))
         else:
             print("tapin: tunnel did not come up, falling back to local url", file=sys.stderr)
     # password rides in the #fragment: one tap on the phone, and browsers never send fragments to the tunnel/server
@@ -229,6 +244,9 @@ def wait(a):
             return done(st, a, now)
         if not now:
             was = None  # saw a login screen; next non-login url means the human finished
+        if st.get("link_pids") and not all(map(alive, st["link_pids"])):  # tunnel/web/VNC died mid-login: bring it back
+            close_link(st); start_link(st); STATE.write_text(json.dumps(st))
+            print(json.dumps({"relinked": st["url"], "password": st["password"]}), file=sys.stderr, flush=True)
         time.sleep(a.every)
     return {"done": False, "reason": "timeout", "already_logged_in": bool(was)}
 

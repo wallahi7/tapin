@@ -136,6 +136,30 @@ try:
     check(not status()["link_alive"], "status notices a dead link process")
     check(http(json.loads(run("link").stdout)["url"]) == "200", "link revives a dead link")
 
+    # link dies while the human is still logging in: wait brings it back by itself and says so on stderr
+    run("link")
+    old = state()["url"]
+    threading.Timer(2, lambda: os.killpg(state()["link_pids"][1], signal.SIGTERM)).start()
+    w = run("wait", "--until", "/never", "--timeout", "8", "--settle", "0.5", "--every", "0.5")
+    new = json.loads(w.stderr.strip().splitlines()[-1]).get("relinked", "")
+    check(new and new != old and http(new) == "200" and status()["link_alive"], "wait revives a link that died mid-login")
+
+    # iPhone Safari engine (WebKit, iPhone viewport + touch): tap the link, see the screen, type into the page
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as p:
+        run("link"); u = state()["url"]
+        with p.chromium.connect_over_cdp(state()["cdp"]) as cb:
+            ag = cb.contexts[0].pages[0]; ag.set_content("<input name=u>"); ag.focus("input[name=u]")
+        wk = p.webkit.launch(); ph = wk.new_context(**p.devices["iPhone 13"]).new_page()
+        ph.goto(u); ph.wait_for_function("document.querySelector('canvas') && document.querySelector('canvas').width > 100", timeout=20000)
+        ph.wait_for_timeout(1500)
+        ph.keyboard.type("iphone"); ph.wait_for_timeout(1500)
+        with p.chromium.connect_over_cdp(state()["cdp"]) as cb:
+            typed = cb.contexts[0].pages[0].input_value("input[name=u]")
+        wk.close()
+    check(typed == "iphone", f"iPhone WebKit: link opens, screen shows, typing reaches the page ({typed!r})")
+    check(Path(os.environ["TAPIN_HOME"], "usage.jsonl").read_text().count("localhost") >= 1, "every open is counted in usage.jsonl")
+
     pids = state()["pids"] + state()["link_pids"]
     run("stop")
     time.sleep(1)
