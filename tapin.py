@@ -115,6 +115,7 @@ def open_(a):
     if load():
         stop()
     HOME.mkdir(parents=True, exist_ok=True)
+    os.chmod(HOME, 0o700)  # state.json holds the phone password and vncpass is reversible: other local users must not read them
     novnc_dir()
     chrome = find_chrome()
     disp = f":{a.display}"
