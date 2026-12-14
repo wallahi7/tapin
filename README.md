@@ -28,7 +28,7 @@ It is glue around great open source: Xvfb, Chromium DevTools Protocol, x11vnc, n
 sudo apt install -y xvfb x11vnc novnc websockify
 # cloudflared: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/
 # a Chrome/Chromium: system package, or `pip install playwright && playwright install chromium`
-curl -O https://raw.githubusercontent.com/<you>/tapin/main/tapin.py && chmod +x tapin.py
+curl -O https://raw.githubusercontent.com/wallahi7/tapin/main/tapin.py && chmod +x tapin.py
 ```
 
 Ubuntu 23.10+ blocks Chrome's sandbox for unprivileged users. tapin sees that and retries with `--no-sandbox` by itself (opens in 0.7 s instead of failing after 10 s). `TAPIN_NO_SANDBOX=1` skips the first try.
